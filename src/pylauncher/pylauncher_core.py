@@ -3,14 +3,14 @@
 #### This file is part of the `pylauncher' package
 #### for parametric job launching
 ####
-#### Copyright Victor Eijkhout 2010-2025
+#### Copyright Victor Eijkhout 2010-2026
 #### eijkhout@tacc.utexas.edu
 ####
 #### https://github.com/TACC/pylauncher
 ####
 ################################################################
 
-pylauncher_version = "5.2"
+pylauncher_version = "5.5"
 docstring = \
 f"""pylauncher.py version {pylauncher_version}
 
@@ -24,6 +24,16 @@ chris.blanton@gatech.edu
 """
 otoelog = """
 Change log
+5.5 UNRELEASED
+- schedule=blocknn
+- signal handler
+5.4
+- detect nested srun
+5.3.2
+- queuestate path no longer relative to dot
+5.3
+- rethink the whole "dividing out common core counts" idea
+- bunch more mypy typing
 5.2
 - submit launcher fixed
 - fixed double counting of cores
@@ -119,7 +129,7 @@ except:
     print("""
 Your python is missing the paramiko module.
 Please do: pip install paramiko
-on the commandline.
+on the Unix commandline.
 This run will now quit.
 """)
     sys.exit(0)
@@ -131,9 +141,8 @@ import stat
 import subprocess
 import time
 import typing
-from typing import Any
-from typing import Optional
-from typing import TypedDict
+from typing import Any, Optional, TypedDict
+from typing import Type
 ## 3.10 from typing import TypeAlias
 import hostlist3 as hs
 
@@ -268,16 +277,16 @@ class Commandline():
 
     * command : a unix commandline
     * cores : an integer core count
-    * dependencies : dependency stuff.
     """
     def __init__(self,command,**kwargs) -> None :
-        self.data = {'command':command}
-        self.data["cores"] = int( kwargs.pop("cores",1) )
-        self.data["dependencies"] = kwargs.pop("dependencies",None)
+        self.data : dict[str,int] = {'command':command,'cores':1}
+        self.data["cores"] = kwargs.pop("cores",1)
     def __getitem__(self,ind):
         return self.data[ind]
-    def __str__(self):
-        r = "command=<<%s>>, cores=%d" % (self["command"],self["cores"])
+    def __str__(self) -> str:
+        command : str = self["command"]
+        cores : int = self["cores"]
+        r : str = f"command=<<{command}>>, cores={cores}"
         return r
 
 class CommandlineGenerator():
@@ -300,7 +309,7 @@ class CommandlineGenerator():
             kwargs.pop("cores")
             raise LauncherException( "Commandline generator should not have cores option" )
         except: pass
-        self.list = [ e for e in kwargs.pop("list",[]) ]
+        self.list : list[Commandline] = [ e for e in kwargs.pop("list",[]) ]
         self.ncommands = len(self.list); self.njobs = 0; self.stopped = False
         nmax = kwargs.pop("nmax",None)
         if nmax is None:
@@ -323,25 +332,25 @@ class CommandlineGenerator():
         DebugTraceMsg("gettingthe commandline generator to abort",
                       self.debug,prefix="Cmd ")
         self.stopped = True
-    def next(self):
-        """Produce the next Commandline object, or return an object telling that the
-        generator is stalling or has stopped"""
+    def next(self) -> Commandline :
+        """Produce the next Commandline object, or raise various errors"""
         if self.stopping() or self.stalling():
             raise LauncherException( "Should not call next when stopping or stalling" )
         if len(self.list)>0:
             j = self.list[0]; self.list = self.list[1:]
             DebugTraceMsg( f"Popping command off list <<{str(j)}>>",
                            self.debug,prefix="Cmd ")
-            self.njobs += 1; return j
+            self.njobs += 1
+            return j
         else:
             raise LauncherException( f"Impossible case <<{str(self)}>>" )
-    def exhausted(self):
+    def exhausted(self) -> bool :
         return self._exhausted and len(self.list)==0
-    def stopping(self):
+    def stopping(self) -> bool :
         return self.stopped \
             or ( ( len(self.list)==0 and self.nmax!=0 ) or \
                  ( self.nmax>0 and self.njobs==self.nmax ) ) 
-    def stalling(self):
+    def stalling(self) -> bool :
         # not any of the "next" cases
         return not ( self.stopping() ) \
             and not ( len(self.list)>0 )
@@ -352,7 +361,8 @@ class ListCommandlineGenerator(CommandlineGenerator):
     """A generator from an explicit list of commandlines.
     """
     def __init__(self,**kwargs) -> None :
-        commandlist = [ Commandline(l,cores=1) for l in kwargs.pop("list",[]) ]
+        commands : list[str] = kwargs.pop("list",[])
+        commandlist = [ Commandline(l,cores=1) for l in commands ]
         CommandlineGenerator.__init__(self,list=commandlist,**kwargs)
 
 class FileCommandlineGenerator(CommandlineGenerator):
@@ -364,54 +374,78 @@ class FileCommandlineGenerator(CommandlineGenerator):
 
     :param filename: (required) name of the file with commandlines
     :param cores: (keyword, default 1) core count to be used for all commands
-    :param dependencies: (keyword, default False) are there task dependencies?
+    :param corespernode: only needed if cores="node"
     """
     def __init__(self,filename,**kwargs) -> None :
-        cores = kwargs.pop("cores",1)
         debugs = kwargs.get("debug","")
-        self.debug = re.search("command",debugs)
-        dependencies = kwargs.pop("dependencies",False)
-        file = open(filename); commandlist = []
-        count = 0
-        for line in file.readlines():
-            ## Parse the line from file.
-            line = line.strip()
-            if re.match('^ *#',line) or re.match('^ *$',line):
-                continue # skip blank and comment
-            ## Default dependencies
-            ## I don't even know what this means.
-            td = str(count)
-            ## Parse dependency
-            if dependencies:
-                split = line.split(",",2)
-                if len(split)<3:
-                    raise LauncherException("No task#/dependency found <<%s>>" % split)
-                c,td,l = split
-            # elif re.match("barrier",line):
-            #     l = pylauncherBarrierString
-            #     c = "1"
-            elif cores=="node":
-                c = 1 # SLURMCoresPerNode()
-                l = line
-            elif cores=="file":
-                ## each line has a core count
-                if re.match("[0-9]+,",line):
-                    split = line.split(",",1)
-                    c,l = split
-                else:
-                    raise LauncherException \
-                        (f"Can not parse line as having a core prefix: <<{line}>>")
-            else:
-                ## default case: 
-                ## cores come from somewhere else
-                c = 1
-                ## line is line
-                l = line
-            DebugTraceMsg( f"append command <<{l}>> on {c} cores", 
+        self.debug = re.search("command",debugs) or re.search("cmd",debugs)
+        core_spec : str = kwargs.pop("cores","1")
+        if core_spec=="node":
+            cores : int = kwargs.pop("corespernode")
+        elif not core_spec=="file":
+            try:
+                cores = int( core_spec )
+            except:
+                raise LauncherException( f"Strange core spec: <<{core_spec}>>" )
+        file = open(filename)
+        self.schedule = kwargs.get("schedule","default")
+        commandlist : list[Commandline] = []
+        blocksize = self.blocksize_from_schedule()
+        DebugTraceMsg( f"using blocksize {blocksize}",self.debug,prefix="Cmd ")
+        lines : list[str] = \
+            [ line for line in [ line.strip() for line in file.readlines() ]
+              # skip blank and comment lines
+              if not ( re.match('^ *#',line) or re.match('^ *$',line) ) ]
+        blockcount = 1
+        # count tasks in the commandline file
+        for linecount,line in enumerate(lines): 
+            # parse core count
+            if core_spec=="file":
+                cores,line = self.coreline_split( line )
+            # substitute macros
+            line = self.tid_substitute( line,linecount )
+            # construct total line
+            if blockcount==1:
+                total_line = line
+            else: total_line += " && " + line
+            if blockcount<blocksize and linecount<len(lines)-1:
+                # if the block is not full, and there are more lines,
+                # read the next line
+                blockcount += 1
+                continue
+            # if block is full, or `lines' is empty, ship out
+            DebugTraceMsg( f"append command <<{total_line}>> on {cores} cores", 
                            self.debug,prefix="Cmd " )
-            commandlist.append( Commandline(l,cores=c,dependencies=td) )
-            count += 1
+            commandlist.append( Commandline(total_line,cores=cores) )
+            # reset for the next block
+            blockcount = 1
+            total_line = ""
         CommandlineGenerator.__init__(self,list=commandlist,**kwargs)
+    def blocksize_from_schedule(self):
+        schedule = self.schedule
+        if schedule=="default":
+            blocksize = 1
+        elif bs := re.match( r'block([0-9]+)',schedule ):
+            blocksize = int( bs.groups()[0] )
+            if not int(blocksize)>0:
+                raise LauncherException\
+                ( f"Invalid blocksize: <<{blocksize}>> from schedule <<{schedule}>>" )
+        else: raise LauncherException\
+            ( f"Could not parse schedule=<<{schedule}>>" )
+        return blocksize
+    def coreline_split( self,line ):
+        ## each line has a core count
+        if re.match("[0-9]+,",line):
+            lcores,line = line.split(",",1)
+            cores = int(lcores)
+        else:
+            raise LauncherException \
+                (f"Can not parse line as having a core prefix: <<{line}>>")
+        return cores,line
+    def tid_substitute( self,line,count ):
+        line = re.sub("PYL_ID",str(count),line)
+        line = re.sub("PYLTID",str(count),line)
+        return line
 
 class StateFileCommandlineGenerator(CommandlineGenerator):
     """A generator for the lines in a queuestate restart file.
@@ -493,9 +527,9 @@ class DirectoryCommandlineGenerator(DynamicCommandlineGenerator):
         self.commandfile_root = commandfile_root
         self.finish_name = commandfile_root+"-finished"
         self.cores = kwargs.pop("cores",1)
-        self.scheduled_jobs = []
+        self.scheduled_jobs : list[int] = []
         DynamicCommandlineGenerator.__init__(self,**kwargs)
-    def next(self):
+    def next(self) -> Commandline :
         """ List the directory and iterate over the commandfiles:
 
         * ignore any open files, which are presumably still being written
@@ -517,7 +551,7 @@ class DirectoryCommandlineGenerator(DynamicCommandlineGenerator):
                 except IOError:
                     print("file still open",f,flush=True)
                     continue
-                jobnumber = f.split('-')[1]
+                jobnumber : int = int( f.split('-')[1] )
                 if jobnumber not in self.scheduled_jobs:
                     self.scheduled_jobs.append(jobnumber)
                     print("scheduling job",jobnumber,flush=True)
@@ -543,8 +577,6 @@ def MakeRandomCommandFile(fn,ncommand,**kwargs):
         generator = kwargs.pop("generator",CountedCommandGenerator(nmax=ncommand,catch="/dev/null"))
     else:
         generator = kwargs.pop("generator",CountedCommandGenerator(nmax=ncommand))
-    # if len(kwargs)>0:
-    #     raise LauncherException("Unprocessed args: %s" % str(kwargs))
     commandlines = open(fn,"w")
     for i in range(ncommand):
         if i%5==0:
@@ -576,17 +608,20 @@ class Completion():
     def __init__(self,**kwargs) -> None :
         self.taskid = kwargs.pop("taskid",0)
         self.workdir = kwargs.pop("workdir",".")
+        self.starttime : float = float( kwargs.get("starttime",time.time()) )
+        self.taskmaxruntime : int = int( kwargs.pop("taskmaxruntime",0) )
         debugs = kwargs.get("debug","")
         self.debug = re.search("task",debugs)
     def attach(self,txt):
         """Attach a completion to a command, giving a new command.
         Default is to return the line unaltered."""
         return txt
-    def test(self):
+    def test(self,curtime : float ) -> bool :
         """Test whether the task has completed"""
-        DebugTraceMsg("default completion test is true",
+        DebugTraceMsg( f"default completion test is on runtime",
                       self.debug,prefix="Task")
-        return True
+        return ( self.taskmaxruntime>0
+                 and curtime-self.starttime>self.taskmaxruntime )
 
 class WrapCompletion(Completion):
     """WrapCompletion is the most common type of completion. It appends
@@ -615,14 +650,18 @@ class WrapCompletion(Completion):
             command_with_stamp = \
                 f"( {txt} ) && touch {self.successname()} ; touch {self.stampname()}"
         return command_with_stamp
-    def test(self):
+    def test(self,curtime : float ) -> bool :
         """Test for the existence of the stamp file"""
-        stampfile = self.stampname()
-        stamptest = os.path.isfile(stampfile)
-        if stamptest:
-            DebugTraceMsg(f"stamp file <<{stampfile}>> detected",
-                          self.debug,prefix="Task")
-        return stamptest
+        if exceeded := Completion.test(self,curtime):
+            DebugTraceMsg( f"runtime exceeded" )
+            return exceeded
+        else:
+            stampfile = self.stampname()
+            stamptest = os.path.isfile(stampfile)
+            if stamptest:
+                DebugTraceMsg(f"stamp file <<{stampfile}>> detected",
+                              self.debug,prefix="Task")
+            return stamptest
     def cleanup(self):
         os.system("rm -f %s" % self.stampname())
 
@@ -639,7 +678,7 @@ class BareCompletion(Completion):
         """Internal function that gives the name of the stamp file,
         including directory path"""
         return "%s/%s%s" % (self.workdir,"expire",str(self.taskid))
-    def test(self):
+    def test(self,**args):
         """Test for the existence of the stamp file"""
         stampfile = self.stampname()
         stamptest = os.path.isfile(stampfile)
@@ -650,6 +689,10 @@ class BareCompletion(Completion):
     def cleanup(self):
         os.system("rm -f %s" % self.stampname())
 
+class FileCompletion(Completion):
+    def __init__(self,**kwargs):
+        throw("Unimplemented completion type, needed in RandomSleepTask")
+
 class Task():
     """A Task is an abstract object associated with a commandline
 
@@ -659,19 +702,20 @@ class Task():
     :param linewrapper: (keyword, required)
     :param debug: (keyword, optional) string of debug keywords
     """
-    def __init__(self,command,**kwargs) -> None :
-        self.command = command["command"]
-
+    def __init__(self,command : Commandline,**kwargs) -> None :
         self.debugs = kwargs.get("debug","")
         self.debug = re.search("task",self.debugs)
         self.workdir = kwargs.pop("workdir",None)
 
         # instantiate a completion for this id.
-        self.taskid = kwargs.pop("taskid")
-        self.completion = kwargs.pop("completionclass")\
-                          (taskid=self.taskid,workdir=self.workdir)
+        self.taskid : int = kwargs.pop("taskid")
+        self.taskmaxruntime : int = int( kwargs.pop("taskmaxruntime",0) )
+        self.completionclass = kwargs.pop("completionclass")
 
-        self.size = command["cores"]
+        self.command : str = command["command"]
+        if re.search( r'\bsrun\b',self.command ):
+            raise LauncherException(f"Detected nested parallelism using srun in line <<{self.command}>>")
+        self.size : int = command["cores"]
         self.has_started = False
         DebugTraceMsg("created task <<%s>>" % str(self),self.debug,prefix="Task")
         self.nodes = None
@@ -683,9 +727,13 @@ class Task():
         This sets ``self.startime`` to right before the execution begins. We do not keep track
         of the endtime, but instead set ``self.runningtime`` in the ``hasCompleted`` routine.
         """
-        self.starttick = kwargs.pop("starttick",0)
-        self.starttime = time.time()
+        self.starttick : int = int( kwargs.pop("starttick",0) )
+        self.starttime : float = time.time()
         self.locator : Optional[HostLocator] = kwargs.pop("locator")
+        self.completion = self.completionclass\
+            (taskid=self.taskid,
+             starttime=self.starttime, taskmaxruntime=self.taskmaxruntime,
+             workdir=self.workdir)
         wrapped,exec_prefix = self.line_with_completion()
 
         # and here we go
@@ -706,8 +754,9 @@ prefix=<<{prefix}>>, cmd=<<{line}>>""",
         return self.has_started
     def line_with_completion(self):
         """Return the task's commandline with completion attached"""
-        line = re.sub("PYL_ID",str(self.taskid),self.command)
-        line = re.sub("PYLTID",str(self.taskid),line)
+        # line = re.sub("PYL_ID",str(self.taskid),self.command)
+        # line = re.sub("PYLTID",str(self.taskid),line)
+        line = self.command # substitution is done in FileCommandlineGenerator
         # ibrun needs to know about the full cores
         ncores = int( os.environ["SLURM_CPUS_ON_NODE"] )
         exec_prefix = \
@@ -718,10 +767,10 @@ prefix=<<{prefix}>>, cmd=<<{line}>>""",
 
         self.actual_command = line
         return self.completion.attach(line),exec_prefix
-    def hasCompleted(self):
+    def hasCompleted(self) -> bool :
         """Execute the completion test of this Task"""
-        completed = self.has_started and self.completion.test()
-        self.runningtime = time.time()-self.starttime
+        completed : bool = self.has_started and self.completion.test(0)
+        self.runningtime : float = time.time()-self.starttime
         if completed:
             DebugTraceMsg( f"completed taskid={self.taskid} in {self.runningtime:5.3f}",
                            self.debug,prefix="Task")
@@ -731,12 +780,12 @@ prefix=<<{prefix}>>, cmd=<<{line}>>""",
         return s
 
 class WrappedTask(Task):
-    def __init__(self,command,**kwargs) -> None :
+    def __init__(self,command : Commandline,**kwargs) -> None :
         # the command includes core count
         Task.__init__(self,command,completionclass=WrapCompletion,**kwargs)
         DebugTraceMsg(f"created wrapped task id={self.taskid}",self.debug,prefix="Task")
 class BareTask(Task):
-    def __init__(self,command,**kwargs) -> None :
+    def __init__(self,command : Commandline,**kwargs) -> None :
         id = kwargs.get("taskid")
         debugs = kwargs.get("debug","")
         debug = re.search("task",debugs)
@@ -767,8 +816,7 @@ class RandomSleepTask(Task):
         completion = kwargs.pop("completion",None)
         if completion is None:
             completion = FileCompletion(taskid=taskid,workdir="./pylauncher_sleep_tmp")
-        command = SleepCommandGenerator(nmax=1,tmax=t,tmin=tmin).next()
-        Task.__init__(self,Commandline(command),taskid=taskid,completion=completion,**kwargs)
+            raise LauncherException( "Not sure about this" )
         
 #
 # different ways of starting up a job
@@ -792,13 +840,13 @@ class Node():
         self.host_dict : HostDict = host_dict
         self.nodeid : int = nodeid; 
         # two initializations before the first ``release`` call:
-        self.free :bool = True
+        self.free :bool = True; self.used : bool = False
         self.tasks_on_this_node : int = -1
         self.taskid : int = -1
         # HACK self.release()
     def occupyWithTask(self,taskid) -> None :
         """Occupy a node with a taskid"""
-        self.free = False; self.taskid = taskid
+        self.free = False; self.used = True; self.taskid = taskid
     def release(self) -> None :
         """Make a node unoccupied"""
         if self.free is not None and self.free:
@@ -884,12 +932,7 @@ class HostPoolBase():
         or a hostname plus core number. This function is called in a loop when a
         ``HostPool`` is created from a ``HostList`` object."""
 
-        # host      = host_dict['host']
-        # core      = host_dict['hostnum']
-        # phys_core = host_dict['phys_core']
-
         node : Node = Node(host_dict,nodeid=len(self.nodes))
-        ## host,core,nodeid=len(self.nodes),phys_core=phys_core)
         self.nodes.append( node )
         self.commandexecutor.setup_on_node(node)
     def __len__(self) -> int :
@@ -898,7 +941,7 @@ class HostPoolBase():
         return sum( [ 1 for n in self.nodes if not n.isfree() ] )
     def record_occupancy(self) -> None :
         self.occupancies.append( self.occupancy() )
-    def max_occupancy(self) -> int :
+    def max_occupancy(self) -> float :
         return max( self.occupancies )
     def average_occupancy(self) -> float :
         return sum( self.occupancies )/len( self.occupancies )
@@ -919,7 +962,7 @@ class HostPoolBase():
         return sorted(u)
     def request_nodes(self,request) -> Optional[HostLocator] :
         """Request a number of nodes; this returns a HostLocator object"""
-        DebugTraceMsg("request %d locus/loci" % request,self.debug,prefix="Host")
+        DebugTraceMsg("request %d core(s)" % request,self.debug,prefix="Host")
         start = 0; found = False    
         while not found:
             if start+request>len(self.nodes):
@@ -958,21 +1001,35 @@ class HostPoolBase():
         if not done:
             raise LauncherException("Could not find nodes associated with id %s"
                                     % str(taskid))
+    #def __iter__(self) -> HostPoolBase : ## this suddenly gives runtime error
+    def __iter__(self)  :
+        self.nodeiter : int = 0
+        return self
+    def __next__(self) -> Node :
+        if self.nodeiter==len(self.nodes):
+            raise StopIteration
+        else:
+            ret : Node = self.nodes[self.nodeiter]
+            self.nodeiter += 1
+            return ret
     def release(self) -> None :
         """If the executor opens ssh connections, we want to close them cleanly."""
-        DebugTraceMsg("release HostpoolBase",self.debug,prefix="Host")
+        DebugTraceMsg("HostpoolBase release",self.debug,prefix="Host")
         self.commandexecutor.terminate()
+        DebugTraceMsg(" .. released",self.debug,prefix="Host")
     def display(self) -> str :
-        return ' '.join( [ str(n.taskid) for n in self.nodes ] )
+        return ' '.join( [ str(n.taskid) for n in self ] )
     def final_report(self) -> str:
         """Return a string that reports how many tasks were run on each node."""
         counts = [ n.tasks_on_this_node for n in self ]
+        unused = sum( [ 1 for n in self if not n.used ] )
         message = f"""Host pool of size {len(self)}.
 
 Number of tasks executed:
 max: {self.max_occupancy()}
 avg: {self.average_occupancy():.2f}
-""" ## % ( len(self),max(counts),sum(counts)/len(counts) )
+unused cores: {unused}
+""" 
         return message
     def printhosts(self) -> str :
         hostlist = ""
@@ -1012,12 +1069,14 @@ class HostPool(HostPoolBase):
             localhost = HostName()
             hostlist = [ localhost for i in range(nhosts) ]
             for i in range(nhosts):
-                self.append_node( {'host':localhost} )
+                self.append_node( {'host':localhost,
+                                   "hostnum":0, "task_loc":0, "phys_core":"0-0" ## defaults!
+                                   } )
         else:
             try :
                 hostlist = kwargs.pop("hostlist")
                 for h in hostlist:
-                    self.append_node(h) #(host=h['host'],core = h['core'],phys_core=h['phys_core'])
+                    self.append_node(h)
             except: raise LauncherException("HostPool creation needs n or list")
         DebugTraceMsg( f"Created host pool from <<{hostlist}>>" ,self.debug,prefix="Host")
     def __del__(self):
@@ -1079,10 +1138,11 @@ class SGEHostList(HostList):
         hostfilename : str = str( os.environ["PE_HOSTFILE"] )
         with open(hostfilename,"r") as hostfile:
             for h in hostfile:
-                line = h.strip(); line = line.split()
-                n = line[1]
+                hostline : str = h.strip()
+                hostinfo : list[str] = hostline.split()
+                n : str = hostinfo[1] # what is this used for?
                 host_dict : HostDict = {
-                    'host':line[0], 'hostnum':0,
+                    'host':hostinfo[0], 'hostnum':0,
                     'task_loc':0, 'phys_core':"" }
                 for i in range(int(n)):
                     host_dict['hostnum'] = i
@@ -1099,7 +1159,10 @@ def SLURMCoresPerNode(**kwargs) -> int :
         slurm_cores_per_node : str = os.environ["SLURM_CPUS_ON_NODE"]
         DebugTraceMsg(f"Found cpus per node: <<{slurm_cores_per_node}>>" ,
                       debug,prefix="Host")
-        cores_per_node : int = int( re.search(r'([0-9]+)',slurm_cores_per_node).groups()[0] )
+        if numspec := re.search(r'([0-9]+)',slurm_cores_per_node):
+            cores_per_node : int = int( numspec.groups()[0] )
+        else:
+            raise LauncherException( f"Could not parse SLURM_CPUS_ON_NODE={slurm_cores_per_node}" )
     except:
         cores_per_node = int( os.environ["SLURM_NPROCS"] ) // SLURMNnodes()
     DebugTraceMsg(f"Using cores per node: <<{cores_per_node}>>" ,
@@ -1111,55 +1174,41 @@ class SLURMHostList(HostList):
         HostList.__init__(self,**kwargs)
         debugs = kwargs.get("debug","")
         debug = re.search("host",debugs)
-        #
-        # determine node capability
-        #
-        cores_per_node = SLURMCoresPerNode(**kwargs)
-        if cpn_override := kwargs.get("corespernode",None):
-            cores_per_node = int( cpn_override )
-            DebugTraceMsg\
-               ( f" .. override of SLURM value: using {cores_per_node} cores per node",
-                 debug,prefix="Host")
+
+        cores_per_node : int = SLURMCoresPerNode(**kwargs)
+        core_msg = f" .. SLURM cores/node: {cores_per_node}"
+        if gpu_override := kwargs.get("gpuspernode",None):
+            # if we're using GPUs, shrink core count to gpu count
+            cores_per_node = int(gpu_override)
+            core_msg = f" .. override of SLURM cores/node with gpucount={cores_per_node}"
+        else:
+            # otherwise get from slurm
+            if core_spec := kwargs.get("cores",None):
+                if core_spec not in ["file","node"] :
+                    cores : int = int( core_spec ) # this can fail, we don't care
+                    excess : int = cores_per_node%cores
+                    if excess>0:
+                        cores_per_node -= excess
+                        core_msg = f" .. cores/node set to {cores_per_node} to fit core spec"
+        DebugTraceMsg( core_msg,debug,prefix="Host" )
         #
         # tasks/node & cores/task
         #
-        corespec = kwargs.get("cores",1)
-        if corespec=="file":
-            reason : str = "core spec in the commandlines file"
-            n_assignable_loci : int = cores_per_node
-        elif corespec=="node":
-            reason = "full node tasks"
-            n_assignable_loci = 1
-        else:
-            reason = f"uniform {corespec} cores per task"
-            try:
-                n_assignable_loci = cores_per_node//int(corespec)
-            except:
-                raise LauncherException( f"invalid core spec: <<{corespec}>>" )
-        ## tasks_per_node = int( kwargs.get("gpuspernode",cores_per_node//n_assignable_loci) )
-
         hlist_str = os.environ["SLURM_NODELIST"]
         hlist = hs.expand_hostlist(hlist_str)
         for inode,nodename in enumerate(hlist):
-            for itask in range(n_assignable_loci):
-                task_cores = "%d-%d" % ( itask * n_assignable_loci, (itask+1) * n_assignable_loci-1 )
+            for itask in range(cores_per_node):
+                task_cores : str = f"{itask}-{itask}"
                 host_dict : HostDict = {
                     'host':nodename,'hostnum':inode,
                     'task_loc':itask,'phys_core':task_cores }
                 self.append(host_dict)
         DebugTraceMsg( f"""
-Ultimately using {n_assignable_loci} assignable loci per node,
-  {reason}
+Ultimately using {cores_per_node} cores per node,
   over {len(hlist)} nodes,
   giving hostlist of length {len(self)}
 """,
                        debug,prefix="Host" )
-
-# SLURM_TASKS_PER_NODE=48
-# SLURM_NPROCS=48
-# SLURM_TACC_CORES=48
-# SLURM_CPUS_ON_NODE=96
-# SLURM_JOB_CPUS_PER_NODE=96
 
 class PBSHostList(HostList):
     def __init__(self,**kwargs) -> None :
@@ -1167,8 +1216,6 @@ class PBSHostList(HostList):
         hostfilename : str = str( os.environ["PBS_NODEFILE"] )
         with open(hostfilename,'r') as hostfile:
             myhostlist = hostfile.readlines()
-            #for host in myhostlist:
-            #    self.append(host.rstrip(),1)
             for i in range(len(myhostlist)):
                 myhostlist[i] = myhostlist[i].rstrip()
                 host_dict : HostDict = {
@@ -1345,7 +1392,7 @@ class TaskQueue():
         self.completed : list[Task] = []
         self.aborted   : list[Task] = []
         self.maxsimul = 0; self.submitdelay = 0
-        self.queuestate = kwargs.pop("queuestate","queuestate")
+        # not used? self.queuestate = kwargs.pop("queuestate","./queuestate")
         self.debugs = kwargs.get("debug",False)
         self.debug = re.search("queue",self.debugs)
         self._didran = False
@@ -1359,9 +1406,9 @@ class TaskQueue():
         DebugTraceMsg("enqueueing <%s>" % str(task),self.debug,prefix="Queue")
         self.queue.append(task)
         self._didran = True
-    def startQueued(self,hostpool : HostPool, **kwargs ) -> None :
+    def startQueued(self,hostpool : HostPoolBase, **kwargs ) -> None :
         """For all queued, try to find nodes to run it on"""
-        tqueue = copy.copy(self.queue)
+        tqueue : list[Task] = copy.copy(self.queue)
         tqueue.sort( key=lambda x:-x.size )
         #
         # This is crude: we don't list the gaps in the hostpool, so 
@@ -1415,11 +1462,11 @@ class TaskQueue():
                               self.debug,prefix="Queue")
                 return t
         return None
-    def __repr__(self):
-        completed = sorted( [ t.taskid for t in self.completed ] )
-        aborted = sorted( [ t.taskid for t in self.aborted] )
-        queued = sorted( [ t.taskid for t in self.queue] )
-        running = sorted( [ t.taskid for t in self.running ] )
+    def __repr__(self) -> str:
+        completed : list[int] = sorted( [ t.taskid for t in self.completed ] )
+        aborted   : list[int] = sorted( [ t.taskid for t in self.aborted] )
+        queued    : list[int] = sorted( [ t.taskid for t in self.queue] )
+        running   : list[int] = sorted( [ t.taskid for t in self.running ] )
         return \
 """\
 completed %3d jobs: %s
@@ -1444,20 +1491,25 @@ running   %3d jobs: %s
         for t in self.completed:
             state += "%s: %s\n" % (t.taskid,t.command)
         return state
-    def final_report(self,runningtime,hostlistlength) -> str:
+    def final_report( self,runningtime,optimalspeedup : float ) -> str:
         """Return a string describing the max and average runtime for each task."""
-        times = [ t.runningtime for t in self.completed]
+        if len(self.completed)==0:
+            maxtime : float = 0; sumtime : float = 0
+            avgtime : float = 0; speedup : float = 0
+        else:
+            times = [ t.runningtime for t in self.completed]
+            maxtime = max(times); sumtime = sum(times); avgtime = sumtime/len(self.completed)
+            speedup = sumtime/runningtime
         message = """tasks completed: %d
 tasks aborted: %d
 max runningtime: %6.2f
 avg runningtime: %6.2f
 aggregate      : %6.2f
 speedup        : %6.2f
-out of ideal   : %d
+out of ideal   : %6.2f
 """ % ( len(self.completed), len(self.aborted),
-        max( times ), sum( times )/len(self.completed),
-        sum( times ), sum( times )/runningtime,
-        hostlistlength,
+        maxtime,avgtime,sumtime,speedup,
+        optimalspeedup,
     )
         return message
 
@@ -1479,25 +1531,27 @@ class TaskGenerator():
     :param skip: (optional) list of tasks to skip, this is for restarted jobs
 
     """
-    def __init__(self,commandlines,**kwargs) -> None :
-        if isinstance(commandlines,(list)):
-            self.commandlinegenerator = ListCommandlineGenerator(list=commandlines)
-        elif isinstance(commandlines,(CommandlineGenerator)):
-            self.commandlinegenerator = commandlines
-        else:
-            raise LauncherException("Invalid commandline generator object")
+    def __init__(self,commandlines : CommandlineGenerator,**kwargs) -> None :
+        # if isinstance(commandlines,(list)):
+        #     self.commandlinegenerator : CommandlineGenerator = \
+        #         ListCommandlineGenerator(list=commandlines)
+        # elif isinstance(commandlines,(CommandlineGenerator)):
+        self.commandlinegenerator : CommandlineGenerator = commandlines
 
-        self.taskclass = kwargs.pop("taskclass")
+        self.taskclass : Type[Task] = kwargs.pop("taskclass")
         ## completion can probably go: the completion is set by the 
         ## specific taskclass
         self.workdir = kwargs.pop("workdir",None)
+        taskmaxruntime = kwargs.pop("taskmaxruntime",0)
         self.completion = kwargs.pop\
-            ("completion",lambda x:Completion(taskid=x,workdir=self.workdir))
+            ("completion",lambda x:Completion\
+             (taskid=x,
+              taskmaxruntime=taskmaxruntime,workdir=self.workdir))
 
         self.taskcount = 0; self.paused = False
         self.debugs = kwargs.get("debug","")
         self.debug = re.search("task",self.debugs)
-        self.skip = kwargs.pop("skip",[])
+        self.skip : list[int] = kwargs.pop("skip",[])
     def append(self,cmdline):
         """Append a Unix commandline to the task generator by 
         appending it to the commandline generator"""
@@ -1505,15 +1559,15 @@ class TaskGenerator():
     def finish(self):
         """Delegate this function to the commandline generator"""
         self.commandlinegenerator.finish()
-    def stalling(self):
+    def stalling(self) -> bool :
         """Delegate this function to the commandline generator"""
         return self.commandlinegenerator.stalling()
-    def stopping(self):
+    def stopping(self) -> bool :
         """Delegate this function to the commandline generator"""
         return self.commandlinegenerator.stopping()
-    def exhausted(self):
+    def exhausted(self) -> bool :
         return self.commandlinegenerator.exhausted()
-    def next(self,imposedcount=None):
+    def next(self,**kwargs) -> Task :
         """Deliver a Task object, or a special string:
 
         * "stall" : the commandline generator will give more, all in good time
@@ -1521,25 +1575,22 @@ class TaskGenerator():
         """
         if self.stalling() or self.stopping():
             raise LauncherException( "This case should not happen" )
-        comm = self.commandlinegenerator.next()
-        if imposedcount is not None:
-            taskid = imposedcount
-        else:
-            taskid = self.taskcount
+        comm : Commandline = self.commandlinegenerator.next()
+        taskid : int = kwargs.get("imposedcount",self.taskcount) ## what does this do?
         self.taskcount += 1
-        if taskid in self.skip:
-            return self.next(imposedcount=imposedcount)
-        else:
-            DebugTraceMsg(f"task generator next: id={taskid}",
-                          self.debug,prefix="Task")
-            return self.taskclass\
-                (comm,taskid=taskid,debug=self.debugs,
-                 workdir = self.workdir,
-                )
+        # if taskid in self.skip:
+        #     return self.next(imposedcount=imposedcount)
+        # else:
+        DebugTraceMsg(f"task generator next: id={taskid}",
+                      self.debug,prefix="Task")
+        return self.taskclass\
+            ( comm,taskid=taskid,debug=self.debugs,
+             workdir = self.workdir,
+             )
     def __iter__(self): return self
 
 class WrappedTaskGenerator(TaskGenerator):
-    def __init__(self,commandlines,**kwargs) -> None :
+    def __init__(self,commandlines : CommandlineGenerator ,**kwargs) -> None :
         TaskGenerator.__init__(self,commandlines,taskclass=WrappedTask,**kwargs)
 class BareTaskGenerator(TaskGenerator):
     def __init__(self,commandlines,**kwargs) -> None :
@@ -1554,18 +1605,21 @@ def TaskGeneratorIterate( gen ):
         yield t
 
 def environment_list():
-    """This function takes a command and turns it into
+    """This function returns a list of lines that together 
+    reproduce the current environment:
     
-    ``cd workdir ; env [the current environment] command``
+    `cd workdir 
+    umask [ current mask ]
+    export [ all the current environment ]'
 
     Note: environment variables with a space, semicolon, or parentheses
     are not transferred.
 
-    :param command: a unix command, including semicolons and whatnot
-    :param workdir: if this is None, the ssh connection will cd to the current directory, otherwise it will go to this workdir. If this is a relative path, it is taken relative to the current directory.
     """
+    global umask
     listcommand = "cd %s\n" % os.environ["PWD"]
 
+    listcommand += f"umask {umask:o}\n"
     for e in os.environ:
         val = os.environ[e]
         #val = re.sub('\(','\(',val); val = re.sub('\)','\)',val)
@@ -1613,8 +1667,6 @@ class Executor():
                 os.mkdir(self.workdir)
         else:
             raise LauncherException("Executor needs explicit workdir")
-        # if len(kwargs)>0:
-        #     raise LauncherException("Unprocessed Executor args: %s" % str(kwargs))
     def workdir_is_safe(self):
         """Test that the working directory is (in) a subdirectory of the cwd"""
         here = os.getcwd(); os.chdir(self.workdir); there = os.getcwd(); os.chdir(here)
@@ -1656,18 +1708,16 @@ class Executor():
                 pipe = ">>"
             else: 
                 pipe = ">"
-            wrappedcommand = "%s %s %s 2>&1" % (execfilename,pipe,execoutname)
+            wrappedcommand = f"{execfilename} {pipe} {execoutname} 2>&1"
         else:
             wrappedcommand = execfilename
         wrappedcommand = prefix+wrappedcommand
-        DebugTraceMsg("commandline <<%s>>" % wrappedcommand,
-                      self.debug,prefix="Exec")
+        DebugTraceMsg( f"commandline <<{wrappedcommand}>>",self.debug,prefix="Exec")
         return wrappedcommand
-    def execute(self,command : str,pool: HostLocator,**kwargs):
+    def execute(self,usercommand : str,pool: HostLocator,**kwargs) -> None :
         raise LauncherException("Should not call default execute")
-    def terminate(self):
-        DebugTraceMsg("base executor terminate",self.debug,prefix="Exec")
-        return
+    def terminate(self) -> None :
+        DebugTraceMsg("base executor terminate (no-op)",self.debug,prefix="Exec")
 
 class LocalExecutor(Executor):
     """Execute a commandline locally, in the background.
@@ -1678,8 +1728,8 @@ class LocalExecutor(Executor):
         self.prefix = kwargs.pop("prefix","")
         Executor.__init__(self,**kwargs)
         DebugTraceMsg("Created local Executor",self.debug,prefix="Exec")
-    def execute(self,command : str,pool: HostLocator,**kwargs):
-        wrapped = self.wrap(command)
+    def execute(self,usercommand : str,pool: HostLocator,**kwargs) -> None:
+        wrapped = self.wrap(usercommand)
         fullcommandline = "%s%s & " % (self.prefix,wrapped)
         DebugTraceMsg("subprocess execution of:\n<<%s>>" % fullcommandline,
                       self.debug,prefix="Exec")
@@ -1712,6 +1762,7 @@ class SSHExecutor(Executor):
     """
     def __init__(self,**kwargs) -> None :
         self.node_client_dict : dict[str,Any] = {}
+        self.node_pids_dict : dict[str,Any] = {}
         Executor.__init__(self,**kwargs)
         self.timeout = kwargs.get("timeout",None)
         self.debug_ssh = re.search("ssh",self.debugs)
@@ -1720,10 +1771,12 @@ class SSHExecutor(Executor):
         host = node.host_dict['host']
         DebugTraceMsg( f"Set up connection to {host}",self.debug_ssh,prefix="SSH")
         if host in self.node_client_dict:
+            DebugTraceMsg( f" .. reusing ssh client to host: {host}",
+                           self.debug_ssh,prefix="SSH")
             node.ssh_client = self.node_client_dict[host]
             node.ssh_client_unique = False
         else:
-            DebugTraceMsg( f"making ssh client to host: {host}",
+            DebugTraceMsg( f" .. making ssh client to host: {host}",
                            self.debug_ssh,prefix="SSH")
             try : 
                 node.ssh_client = ssh_client(host,debug=self.debug)
@@ -1731,10 +1784,11 @@ class SSHExecutor(Executor):
                 print( f"\nParamiko could not create ssh client to {host}\n",flush=True)
             node.ssh_client_unique = True
             self.node_client_dict[host] = node.ssh_client
+            self.node_pids_dict[host] = []
     def release_from_node(self,node):
         if node.ssh_client_unique:
             node.ssh_client.close()
-    def execute(self,usercommand : str,pool : HostLocator, **kwargs):
+    def execute(self,usercommand : str,pool : HostLocator, **kwargs) -> None:
         """SSHExecutor.execute: 
         Execute a commandline in the background on the ssh_client object
         in this Executor object.
@@ -1763,12 +1817,29 @@ class SSHExecutor(Executor):
         DebugTraceMsg("Executing << ( %s ) & >> on <<%s>>" % (wrapped_line,hostname),
                       self.debug,prefix="SSH")
         ssh = self.node_client_dict[hostname]
+        cmdline = f"( {wrapped_line} ) & echo $!"
         try:
-            stdin,stdout,stderr = ssh.exec_command( f"( {wrapped_line} ) &" ,timeout=self.timeout)
+            stdin,stdout,stderr = ssh.exec_command( cmdline ,timeout=self.timeout)
         except : # old paramiko value? ChannelException:
             DebugTraceMsg("Channel exception; let's see if this blows over",prefix="SSH")
             time.sleep(3)
-            stdin,stdout,stderr = ssh.exec_command( f"( {wrapped_line} ) &" ,timeout=self.timeout)
+            stdin,stdout,stderr = ssh.exec_command( cmdline ,timeout=self.timeout)
+        pid = stdout.readline().strip('\n')
+        self.node_pids_dict[hostname].append(pid)
+    def send_signal( self,signal : str ) -> None:
+        # this is activated by the global signal handler `pylauncher_signal_handler'
+        # it sends the signal to all running processes.
+        unix_signal = re.sub("SIG","",signal)
+        for hostname in self.node_pids_dict.keys():
+            ssh = self.node_client_dict[hostname]
+            pids = " ".join(         self.node_pids_dict[hostname] )
+            print( f"Sending signal {unix_signal} to host={hostname}, processes={pids}" )
+            for p in pids:
+                try:
+                    ssh.exec_command( f"kill -{unix_signal} -{p}" )
+                except EOFError:
+                    print("Find out what goes wrong with this signal")
+                    pass
     def end_execution(self):
         DebugTraceMsg("SSH executor end session",self.debug,prefix="Exec")
         self.session.send('\x03')
@@ -1783,11 +1854,11 @@ class SubmitExecutor(Executor):
         self.submitparams = submitparams
         Executor.__init__(self,**kwargs)
         DebugTraceMsg("Created Slurm Submit Executor",self.debug,prefix="Exec")
-    def execute(self,command : str,pool: HostLocator,**kwargs):
+    def execute(self,usercommand : str,pool: HostLocator,**kwargs):
         id = kwargs.pop("id","0")
         completion_function = lambda x:WrapCompletion(taskid=x,workdir=self.workdir)
         completion = completion_function(id)
-        command_and_stamp = completion.attach(command)
+        command_and_stamp = completion.attach(usercommand)
         scriptname = f"{self.workdir}/jobscript{id}"
         with open( scriptname , "w" ) as jobscript:
             jobscript.write(
@@ -1816,7 +1887,7 @@ class MPIExecutor(Executor):
         self.hfswitch = kwargs.pop("hfswitch","-machinefile")
         Executor.__init__(self,catch_output=False,**kwargs)
         self.popen_object : Optional[ Popen[bytes] ] = None
-    def execute(self,command : str,pool: HostLocator,**kwargs):
+    def execute(self,usercommand : str,pool: HostLocator,**kwargs):
         """MPIExecutor.execute:
         Because we do not have all the work that ibrun does on TACC systems, we will have 
         handle more parts.
@@ -1839,16 +1910,16 @@ class MPIExecutor(Executor):
         with open(os.path.join(self.workdir,hostfilename+str(hostfilenumber)),'w') as myhostfile:
             for machine in machinelist:
                 myhostfile.write(machine+'\n')
-        full_commandline = "mpirun -np {0} {1} {2} {3} ".format(np,self.hfswitch,os.path.join(self.workdir,hostfilename+str(hostfilenumber)),self.wrap(command))
+        full_commandline = "mpirun -np {0} {1} {2} {3} ".format(np,self.hfswitch,os.path.join(self.workdir,hostfilename+str(hostfilenumber)),self.wrap(usercommand))
         DebugTraceMsg("executed commandline: <<%s>>" % full_commandline, self.debug,prefix="Exec")
         p = subprocess.Popen(full_commandline,shell=True,stdout=stdout)
         self.popen_object = p
     def terminate(self):
         DebugTraceMsg("MPI executor terminate",self.debug,prefix="Exec")
         if self.popen_object is not None:
+            DebugTraceMsg(" .. popen object terminate",self.debug,prefix="Exec")
             self.popen_object.terminate()
-
-
+        Executor.terminate()
 
 class IbrunExecutor(Executor):
     """An Executor derived class for the shift/offset version of ibrun
@@ -1863,7 +1934,7 @@ class IbrunExecutor(Executor):
             raise LauncherException("IbrunExecutor does not take catch_output parameter")
         Executor.__init__(self,**kwargs) # ,catch_output=False ## Why?
         self.popen_object = None
-    def execute(self,command : str,pool: HostLocator,**kwargs):
+    def execute(self,usercommand : str,pool: HostLocator,**kwargs):
         """Much like ``SSHExecutor.execute()``, except that it has an exec_prefix
         like ``ibrun -n -o``
         This is either passed in if the command is bare
@@ -1873,7 +1944,7 @@ class IbrunExecutor(Executor):
         This means the pool goes unused.
         """
         exec_prefix = kwargs.pop("prefix",None)
-        wrapped_command = self.wrap(command)
+        wrapped_command = self.wrap(usercommand)
         if exec_prefix is None:
             full_commandline = f"{wrapped_command}" # note: absolute path
         else:
@@ -1890,7 +1961,10 @@ class IbrunExecutor(Executor):
     def terminate(self):
         DebugTraceMsg("Ibrun executor terminate",self.debug,prefix="Exec")
         if self.popen_object is not None:
+            DebugTraceMsg(" .. popen object terminate",self.debug,prefix="Exec")
             self.popen_object.terminate()
+        Executor.terminate(self)
+        DebugTraceMsg(" .. ibrun executor terminated",self.debug,prefix="Exec")
     ## no setup_on_node or release_from_node needed
 
 class MpiexecExecutor(Executor):
@@ -1905,11 +1979,11 @@ class MpiexecExecutor(Executor):
             raise LauncherException("IbrunExecutor does not take catch_output parameter")
         Executor.__init__(self,catch_output=False,**kwargs)
         self.popen_object = None
-    def execute(self,command : str,pool : HostLocator,**kwargs):
+    def execute(self,usercommand : str,pool : HostLocator,**kwargs):
         """Much like ``SSHExecutor.execute()``, except that it prefixes
         with ``ibrun -n -o``
         """
-        wrapped_command = self.wrap(command)
+        wrapped_command = self.wrap(usercommand)
         stdout = kwargs.pop("stdout",subprocess.PIPE)
         full_commandline \
             =  "mpiexec -n %d %s" % \
@@ -1923,7 +1997,10 @@ class MpiexecExecutor(Executor):
     def terminate(self):
         DebugTraceMsg("Ibrun executor terminate",self.debug,prefix="Exec")
         if self.popen_object is not None:
+            DebugTraceMsg(" .. popen object terminate",self.debug,prefix="Exec")
             self.popen_object.terminate()
+        Executor.terminate()
+        DebugTraceMsg(" .. ibrun executor terminated",self.debug,prefix="Exec")
 
 class LauncherJob():
     """LauncherJob class. Keyword arguments:
@@ -1940,13 +2017,22 @@ class LauncherJob():
         self.debugs = kwargs.get("debug","")
         self.debug = re.search("job",self.debugs)
         self.hostpool : HostPoolBase = self.compulsory_hostpool( **kwargs )
+        corespec : str = kwargs.get("cores",1)
+        if corespec=="file":
+            self.uniformcorecount : int = 1
+        elif corespec=="node":
+            self.uniformcorecount = int( kwargs.get("corespernode",1) )
+        else:
+            self.uniformcorecount = int(corespec)
+        print( f"Using uniform core count {self.uniformcorecount}" )
         self.workdir = kwargs.pop("workdir",".")
-        self.queuestate = self.workdir+"/"+kwargs.pop("queuestate","queuestate")
+        self.queuestate = kwargs.pop("queuestate","./queuestate")
         try:
             self.taskgenerator = kwargs.pop("taskgenerator")
         except:
             raise LauncherException("Need a task generator")
         self.delay = kwargs.pop("delay",.5)
+        self.schedule = kwargs.get("schedule","default")
         self.queue = TaskQueue(debug=self.debugs)
         self.maxruntime = kwargs.pop("maxruntime",0)
         self.taskmaxruntime = kwargs.pop("taskmaxruntime",0)
@@ -1982,7 +2068,7 @@ class LauncherJob():
             raise LauncherException( f"Not a task: <<{str(task)}>> is <<{type(task)}>>" )
         DebugTraceMsg( f"enqueueing new task <<{str(task)}>>",self.debug,prefix="Job ")
         self.queue.enqueue(task)
-    def tick(self,**kwargs):
+    def tick(self,**kwargs) -> None:
         """This routine does a single time step in a launcher's life, and reports back
         to the user. Specifically:
 
@@ -2045,7 +2131,7 @@ class LauncherJob():
             self.hostpool.releaseNodesByTask(completeID)
             message = "truncated %s" % str(completeID)
         return message
-    def handle_enqueueing(self):
+    def handle_enqueueing(self) -> None :
         if self.taskgenerator.stalling():
             DebugTraceMsg("stalling",self.debug,prefix="Job ")
         elif self.taskgenerator.stopping():
@@ -2057,7 +2143,7 @@ class LauncherJob():
             DebugTraceMsg( f"enqueue task <<{task}>>",self.debug,prefix="Job " )
     def post_process(self,taskid):
         DebugTraceMsg( f"Task {taskid} expired",self.debug,prefix="Job " )
-    def run(self,**kwargs):
+    def run(self,**kwargs) -> None :
         """Invoke the launcher job, and call ``tick`` until all jobs are finished."""
         monitor = kwargs.pop("monitor",NullMonitor)
         if re.search("host",self.debugs):
@@ -2079,20 +2165,20 @@ class LauncherJob():
                 DebugTraceMsg("all enqueued tasks are now completed",self.debug,prefix="Job ")
                 break
         self.hostpool.release()
-    def finish(self):
+        DebugTraceMsg("Run finished",self.debug,prefix="Job ")
+    def finish(self) -> None :
         self.taskgenerator.finish()
-    def finished(self):
+    def finished(self) -> bool :
         """Condition for breaking down the iteration mechanism"""
         return self.taskgenerator.exhausted() and self.queue.isEmpty()
-    def final_report(self):
+    def final_report(self,**kwargs) -> str:
         """Return a string describing the total running time, as well as
         including the final report from the embedded ``HostPool`` and ``TaskQueue``
         objects."""
-        jobtype=f"Launcher type: {self.__class__.__name__}"
+        jobtype : str = kwargs.get("jobtype",self.__class__.__name__)
         message = """
 ==========================
-Launcher run completed.
-%s
+Launcher run completed, launcher type: %s
 
 total running time: %6.2f
 
@@ -2100,7 +2186,8 @@ total running time: %6.2f
 %s
 ==========================
 """ % ( jobtype,self.runningtime,
-        self.queue.final_report(self.runningtime,len(self.hostpool)),# ends with newline
+        self.queue.final_report\
+            (self.runningtime,len(self.hostpool)/self.uniformcorecount),# ends with newline
         self.hostpool.final_report(), # ends with newline
        )
         return message
@@ -2120,7 +2207,12 @@ def SlurmSqueueMonitor():
                          stderr=subprocess.STDOUT)
 
 
-def ClassicLauncher(commandfile,*args,**kwargs):
+def print_launcher_header( jobtype ):
+    print( f"Pylauncher v{pylauncher_version} job, type={jobtype}, starting {datetime.today().strftime('%Y-%m-%d %H:%M:%S')}" )
+    print( f" .. using python {sys.version}" )
+    print( f" .. using paramiko {paramiko.file}" )
+
+def ClassicLauncher(commandfile,*args,**kwargs) -> None:
     """A LauncherJob for a file of single or multi-threaded commands.
 
     The following values are specified for your convenience:
@@ -2137,37 +2229,44 @@ def ClassicLauncher(commandfile,*args,**kwargs):
     :param workdir: (keyword, optional, default=pylauncher_tmp_jobid) directory for output and temporary files; the launcher refuses to reuse an already existing directory
     :param debug: debug types string (optional, keyword)
     """
-    print( f"Pylauncher v{pylauncher_version} job, type=ClassicLauncher, starting {datetime.today().strftime('%Y-%m-%d %H:%M:%S')}" )
+    global the_executor
+    jobtype = "ClassicLauncher"
+    print_launcher_header( jobtype )
     jobid = JobId()
     debug = kwargs.get("debug","")
     workdir = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
-    # #
-    # # we pop the cores because at least the commandline generator
-    # # doesn't need it
-    # #
-    # cores = kwargs.pop("cores",1)
 
     numactl = kwargs.get("numactl",None)
     resume = kwargs.pop("resume",None)
     if resume is not None and not (resume=="0" or resume=="no"):
-        generator = StateFileCommandlineGenerator(commandfile,**kwargs)
+        generator : CommandlineGenerator = StateFileCommandlineGenerator\
+            (commandfile,corespernode=SLURMCoresPerNode(**kwargs),**kwargs)
     else:
-        generator = FileCommandlineGenerator(commandfile,**kwargs)
+        generator = FileCommandlineGenerator\
+            (commandfile,corespernode=SLURMCoresPerNode(**kwargs),**kwargs)
     commandexecutor = SSHExecutor(workdir=workdir,**kwargs)
+    the_executor = commandexecutor
+    signal.signal( signal.SIGUSR1,pylauncher_signal_handler )
+                   #lambda signum,frame:pylauncher_signal_handler(signum,frame,commandexecutor) )
+    corespernode : int = int( kwargs.get("corespernode",SLURMCoresPerNode(**kwargs)) )
+    taskmaxruntime = kwargs.pop("taskmaxruntime",0)
     job = LauncherJob(
         hostpool=HostPool(
             hostlist=HostListByName(**kwargs),
             commandexecutor=commandexecutor,workdir=workdir,
             **kwargs,
         ),
-        taskgenerator=WrappedTaskGenerator( 
-            FileCommandlineGenerator(commandfile, **kwargs),
-            workdir=workdir, **kwargs ),
+        taskgenerator=WrappedTaskGenerator(
+            generator,
+            taskmaxruntime=taskmaxruntime, workdir=workdir, **kwargs ),
+        corespernode=corespernode,
         **kwargs)
     job.run()
-    print(job.final_report(),flush=True)
+    print( "Prepating final report" )
+    report : str = job.final_report(jobtype=jobtype)
+    print(report,flush=True)
 
-def LocalLauncher(commandfile,nhosts,*args,**kwargs):
+def LocalLauncher(commandfile,nhosts,*args,**kwargs) -> None:
     """A LauncherJob for a file of single or multi-threaded commands, running locally
 
     The following values are specified for your convenience:
@@ -2183,29 +2282,34 @@ def LocalLauncher(commandfile,nhosts,*args,**kwargs):
     :param workdir: (keyword, optional, default=pylauncher_tmp_jobid) directory for output and temporary files; the launcher refuses to reuse an already existing directory
     :param debug: debug types string (optional, keyword)
     """
-    print( f"Pylauncher v{pylauncher_version} job, type=LocalLauncher starting" )
+    jobtype = "LocalLauncher"
+    print_launcher_header( jobtype )
     jobid = JobId()
     debug = kwargs.get("debug","")
     workdir = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
-    cores = kwargs.pop("cores",1)
     resume = kwargs.pop("resume",None)
     if resume is not None and not (resume=="0" or resume=="no"):
-        generator = StateFileCommandlineGenerator(commandfile,cores=cores,debug=debug)
+        generator : CommandlineGenerator = \
+            StateFileCommandlineGenerator( commandfile,**kwargs )
     else:
-        generator = FileCommandlineGenerator(commandfile,cores=cores,debug=debug)
+        generator = \
+            FileCommandlineGenerator( commandfile,**kwargs )
+    corespernode : int = int( kwargs.get("corespernode",SLURMCoresPerNode(**kwargs)) )
+    taskmaxruntime = kwargs.pop("taskmaxruntime",0)
     job = LauncherJob(
         hostpool=LocalHostPool( nhosts=nhosts ),
         taskgenerator=WrappedTaskGenerator( 
-            FileCommandlineGenerator(commandfile,cores=cores,debug=debug),
-            workdir=workdir, **kwargs ),
+            FileCommandlineGenerator( commandfile,**kwargs ),
+            taskmaxruntime=taskmaxruntime, workdir=workdir, **kwargs ),
+        corespernode=corespernode,
         **kwargs)
     job.run()
-    print(job.final_report(),flush=True)
+    print(job.final_report(jobtype=jobtype),flush=True)
 
-def ResumeClassicLauncher(commandfile,**kwargs):
+def ResumeClassicLauncher(commandfile,**kwargs) -> None:
     ClassicLauncher(commandfile,resume=1,**kwargs)
 
-def MPILauncher(commandfile,**kwargs):
+def MPILauncher(commandfile,**kwargs) -> None:
     '''A LauncherJob for a file of small MPI jobs, for a system not using Ibrun
     
     The following values are specified using other functions.
@@ -2219,25 +2323,30 @@ def MPILauncher(commandfile,**kwargs):
     :param cores: number of cores (keyword, optional, default=4, see ``FileCommandlineGenerator`` for more explanation)
     :param workdir: directory for output and temporary files (optional, keyword, default uses the job number); the launcher refuses to resuse an already existing directory
     :param debug: debug types string (optional, keyword)
-    :param hfswitch: Switch used to determine the hostifle switch used with your MPI distribution. Default is -machinefile (optional,keyword)
+    :param hfswitch: Switch used to determine the hostfile switch used with your MPI distribution. Default is -machinefile (optional,keyword)
     '''
-    print( f"Pylauncher v{pylauncher_version} job, type=MPILauncher starting" )
+    jobtype = "MPILauncher"
+    print_launcher_header( jobtype )
     jobid = JobId()
     debug = kwargs.get("debug","")
     workdir = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
-    cores =  kwargs.pop("cores",4)
     hfswitch = kwargs.pop("hfswitch","-machinefile")
+    corespernode : int = int( kwargs.get("corespernode",SLURMCoresPerNode(**kwargs)) )
+    taskmaxruntime = kwargs.pop("taskmaxruntime",0)
     job = LauncherJob(
-        hostpool=HostPool( hostlist=HostListByName(cores=cores,debug=debug),
-            commandexecutor=MPIExecutor(workdir=workdir,debug=debug,hfswitch=hfswitch), debug=debug ),
+        hostpool=HostPool( hostlist=HostListByName(**kwargs),
+            commandexecutor=MPIExecutor(workdir=workdir,debug=debug,hfswitch=hfswitch),
+            debug=debug ),
         taskgenerator=WrappedTaskGenerator( 
-            FileCommandlineGenerator(commandfile,cores=cores,debug=debug),
-            workdir=workdir, **kwargs ),
+            FileCommandlineGenerator(commandfile,corespernode=corespernode,
+                                     **kwargs),
+            taskmaxruntime=taskmaxruntime, workdir=workdir, **kwargs ),
+        corespernode=corespernode,
         **kwargs)
     job.run()
-    print(job.final_report(),flush=True)
+    print(job.final_report(jobtype=jobtype),flush=True)
 
-def IbrunLauncher(commandfile,**kwargs):
+def IbrunLauncher(commandfile,**kwargs) -> None:
     """A LauncherJob for a file of small MPI jobs.
 
     The following values are specified for your convenience:
@@ -2252,28 +2361,30 @@ def IbrunLauncher(commandfile,**kwargs):
     :param workdir: directory for output and temporary files (optional, keyword, default uses the job number); the launcher refuses to reuse an already existing directory
     :param debug: debug types string (optional, keyword)
     """
-    print( f"Pylauncher v{pylauncher_version} job, type=IbrunLauncher starting" )
+    jobtype = "IbrunLauncher"
+    print_launcher_header( jobtype )
     jobid = JobId()
     debug = kwargs.get("debug","")
     workdir = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
-    cores = kwargs.pop("cores",4)
     numactl = kwargs.pop("numactl",None)
-    corespernode = kwargs.pop("corespernode",None)
     resume = kwargs.pop("resume",None)
-    commandexecutor = IbrunExecutor(workdir=workdir,debug=debug)
+    commandexecutor = IbrunExecutor(workdir=workdir,**kwargs)
+    corespernode : int = int( kwargs.get("corespernode",SLURMCoresPerNode(**kwargs)) )
+    taskmaxruntime = kwargs.pop("taskmaxruntime",0)
     job = LauncherJob(
         hostpool=HostPool( 
-            hostlist=HostListByName(cores=cores,debug=debug),
-            commandexecutor=commandexecutor,workdir=workdir,
-            debug=debug ),
+            hostlist=HostListByName(**kwargs),
+            commandexecutor=commandexecutor,workdir=workdir,**kwargs),
         taskgenerator=WrappedTaskGenerator( 
-            FileCommandlineGenerator(commandfile,cores=cores,debug=debug),
-            workdir=workdir, **kwargs ),
+            FileCommandlineGenerator(commandfile,corespernode=corespernode,
+                                     **kwargs),
+            taskmaxruntime=taskmaxruntime, workdir=workdir, **kwargs ),
+        corespernode=corespernode,
         **kwargs)
     job.run()
-    print(job.final_report(),flush=True)
+    print(job.final_report(jobtype=jobtype),flush=True)
 
-def GPULauncher(commandfile,**kwargs):
+def GPULauncher(commandfile,**kwargs) -> None :
     """A LauncherJob for a file of small MPI jobs.
 
     The following values are specified for your convenience:
@@ -2288,26 +2399,31 @@ def GPULauncher(commandfile,**kwargs):
     :param workdir: directory for output and temporary files (optional, keyword, default uses the job number); the launcher refuses to reuse an already existing directory
     :param debug: debug types string (optional, keyword)
     """
-    print( f"Pylauncher v{pylauncher_version} job, type=GPULauncher starting" )
+    jobtype = "GPULauncher"
+    print_launcher_header( jobtype )
     jobid = JobId()
     debug = kwargs.get("debug","")
     workdir = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
     if ( cores := kwargs.pop("cores",0) )>0:
         raise LauncherException("GPU Launcher should have gpu, not core, specification")
     gpuspernode = kwargs.pop("gpuspernode",1)
+    corespernode : int = int( kwargs.get("corespernode",SLURMCoresPerNode(**kwargs)) )
+    taskmaxruntime = kwargs.pop("taskmaxruntime",0)
     job = LauncherJob(
         hostpool=HostPool( hostlist=HostListByName(gpuspernode=gpuspernode,debug=debug),
             commandexecutor=SSHExecutor\
                 (numactl="gpu", workdir=workdir ,**kwargs),
             workdir=workdir, debug=debug ),
         taskgenerator=WrappedTaskGenerator( 
-            FileCommandlineGenerator(commandfile,debug=debug),
-            workdir=workdir, **kwargs ),
+            FileCommandlineGenerator(commandfile,corespernode=corespernode,
+                                     **kwargs),
+            taskmaxruntime=taskmaxruntime, workdir=workdir, **kwargs ),
+        corespernode=corespernode,
         **kwargs)
     job.run()
-    print(job.final_report(),flush=True)
+    print(job.final_report(jobtype=jobtype),flush=True)
 
-def RemoteLauncher(commandfile,hostlist,**kwargs):
+def RemoteLauncher(commandfile,hostlist,**kwargs) -> None :
     """A LauncherJob for a file of single or multi-thread commands, executed remotely.
 
     The following values are specified for your convenience:
@@ -2322,25 +2438,29 @@ def RemoteLauncher(commandfile,hostlist,**kwargs):
     :param workdir: directory for output and temporary files (optional, keyword, default uses the job number); the launcher refuses to reuse an already existing directory
     :param debug: debug types string (optional, keyword)
     """
-    print( f"Pylauncher v{pylauncher_version} job, type=RemoteLauncher starting" )
+    jobtype = "RemoteLauncher"
+    print_launcher_header( jobtype )
     jobid = "000"
     debug = kwargs.get("debug","")
     workdir = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
     ppn = kwargs.pop("ppn",4)
-    cores = kwargs.pop("cores",1)
+    corespernode : int = int( kwargs.get("corespernode",SLURMCoresPerNode(**kwargs)) )
+    taskmaxruntime = kwargs.pop("taskmaxruntime",0)
     job = LauncherJob(
         hostpool=HostPool( 
             hostlist=ListHostList(hostlist,ppn=ppn,debug=debug),
             commandexecutor=SSHExecutor(workdir=workdir,**kwargs),
-            workdir=workdir, debug=debug ),
+            workdir=workdir,**kwargs ),
         taskgenerator=WrappedTaskGenerator( 
-            FileCommandlineGenerator(commandfile,cores=cores,debug=debug),
-            workdir=workdir, **kwargs ),
+            FileCommandlineGenerator(commandfile,corespernode=corespernode,
+                                     **kwargs),
+            taskmaxruntime=taskmaxruntime, workdir=workdir, **kwargs ),
+        corespernode=corespernode,
         **kwargs)
     job.run()
-    print(job.final_report(),flush=True)
+    print(job.final_report(jobtype=jobtype),flush=True)
 
-def SubmitLauncher(commandfile,submitparams,**kwargs):
+def SubmitLauncher(commandfile,submitparams,**kwargs) -> None :
     """A LauncherJob for a file of single or multi-thread commands, executed remotely.
 
     The following values are specified for your convenience:
@@ -2355,31 +2475,36 @@ def SubmitLauncher(commandfile,submitparams,**kwargs):
     :param workdir: directory for output and temporary files (optional, keyword, default uses the job number); the launcher refuses to reuse an already existing directory
     :param debug: debug types string (optional, keyword)
     """
+    jobtype = "SubmitLauncher"
+    print_launcher_header( jobtype )
     jobid = "000"
     debug = kwargs.get("debug","")
     nactive = kwargs.pop("nactive",1)
     queue = kwargs.pop("queue","normal")
     workdir = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
-    cores = kwargs.pop("cores",1)
     if debug:
         monitor = SlurmSqueueMonitor
     else: monitor = NullMonitor
+    corespernode : int = int( kwargs.get("corespernode",1) )
+    taskmaxruntime = kwargs.pop("taskmaxruntime",0)
     job = LauncherJob(
         hostpool=HostPool( 
             hostlist=ListHostList(
                 [ {'host':queue,'hostnum':isub,'task_loc':isub,'phys_core':""}
                   for isub in range(nactive)], debug=debug),
             commandexecutor=SubmitExecutor(
-                submitparams, workdir=workdir, debug=debug),
-            workdir=workdir, debug=debug ),
+                submitparams, workdir=workdir, **kwargs),
+            workdir=workdir, **kwargs ),
         taskgenerator=BareTaskGenerator( 
-            FileCommandlineGenerator(commandfile,cores=cores,debug=debug),
-            workdir=workdir, debug=debug ),
+            FileCommandlineGenerator(commandfile,**kwargs),
+            taskmaxruntime=taskmaxruntime, workdir=workdir, **kwargs ),
+        corespernode=corespernode,
         **kwargs)
     job.run(monitor=monitor)
-    print(job.final_report(),flush=True)
+    jobtype = "SubmitLauncher"
+    print(job.final_report(jobtype=jobtype),flush=True)
 
-def DynamicLauncher( *args,**kwargs ):
+def DynamicLauncher( *args,**kwargs ) -> LauncherJob :
     """A LauncherJob for a file of single or multi-threaded commands.
 
     The following values are specified for your convenience:
@@ -2395,23 +2520,23 @@ def DynamicLauncher( *args,**kwargs ):
     :param workdir: (keyword, optional, default=pylauncher_tmp_jobid) directory for output and temporary files; the launcher refuses to reuse an already existing directory
     :param debug: debug types string (optional, keyword)
     """
-    print( f"Pylauncher v{pylauncher_version} job, type=DynamicLauncher starting" )
+    jobtype = "DynamicLauncher"
+    print_launcher_header( jobtype )
     jobid = JobId()
     debug = kwargs.get("debug","")
-    cores = kwargs.get("cores",1)
     workdir = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
-    corespernode = kwargs.get("corespernode",None)
     commandexecutor = SSHExecutor(workdir=workdir,**kwargs)
+    corespernode : int = int( kwargs.get("corespernode",SLURMCoresPerNode(**kwargs)) )
     return DynamicLauncherJob(
         hostpool=HostPool(
-            hostlist=HostListByName(cores=cores,debug=debug),
-            cores=cores,
+            hostlist=HostListByName(**kwargs),
             commandexecutor=commandexecutor,workdir=workdir,
-            debug=debug ),
+            **kwargs ),
         workdir=workdir, # pass to TaskGenerator
+        corespernode=corespernode,
         **kwargs)
 
-def RemoteIbrunLauncher(commandfile,hostlist,**kwargs):
+def RemoteIbrunLauncher(commandfile,hostlist,**kwargs) -> None :
     """A LauncherJob for a file of small MPI jobs, executed remotely.
 
     The following values are specified for your convenience:
@@ -2426,21 +2551,27 @@ def RemoteIbrunLauncher(commandfile,hostlist,**kwargs):
     :param workdir: directory for output and temporary files (optional, keyword, default uses the job number); the launcher refuses to reuse an already existing directory
     :param debug: debug types string (optional, keyword)
     """
+    jobtype = "RemoteIbrunLauncher"
+    print_launcher_header( jobtype )
     jobid = 000
     debug = kwargs.get("debug","")
     workdir = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
     ppn = kwargs.pop("ppn",4)
-    cores = kwargs.pop("cores",4)
+    corespernode : int = int( kwargs.get("corespernode",SLURMCoresPerNode(**kwargs)) )
+    taskmaxruntime = kwargs.pop("taskmaxruntime",0)
     job = LauncherJob(
         hostpool=HostPool( 
             hostlist=ListHostList(hostlist,ppn=ppn,debug=debug),
             commandexecutor=SSHExecutor(workdir=workdir,**kwargs), debug=debug ),
         taskgenerator=WrappedTaskGenerator( 
-            FileCommandlineGenerator(commandfile,cores=cores,debug=debug),
-            workdir=workdir, **kwargs ),
+            FileCommandlineGenerator(commandfile,corespernode=corespernode,
+                                     **kwargs),
+            taskmaxruntime=taskmaxruntime, workdir=workdir, **kwargs ),
+        corespernode=corespernode,
         **kwargs)
     job.run()
-    print(job.final_report(),flush=True)
+    jobtype = "RemoteIbrunLauncher"
+    print(job.final_report(jobtype=jobtype),flush=True)
 
 class DynamicLauncherJob(LauncherJob):
     """A LauncherJob derived class that is designed for dynamic adding of commands.
@@ -2454,13 +2585,19 @@ class DynamicLauncherJob(LauncherJob):
 
     """
     def __init__(self,**kwargs) -> None :
+        jobtype = "DynamicLauncher"
+        print_launcher_header( jobtype )
+        jobid = JobId()
         debug = kwargs.get("debug","")
+        corespernode : int = int( kwargs.get("corespernode",SLURMCoresPerNode(**kwargs)) )
+        taskmaxruntime = kwargs.pop("taskmaxruntime",0)
+        workdir : str = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
         LauncherJob.__init__(
             self,
             taskgenerator=WrappedTaskGenerator(
                 DynamicCommandlineGenerator( **kwargs ),
-                **kwargs,
-            ),
+                taskmaxruntime=taskmaxruntime, workdir=workdir, **kwargs ),
+            corespernode=corespernode,
             **kwargs)
     def append(self,commandline) -> None :
         """Append a Unix commandline to the generator"""
@@ -2468,31 +2605,64 @@ class DynamicLauncherJob(LauncherJob):
     def finish(self) -> None :
         self.taskgenerator.finish()
 
-def MICLauncher(commandfile,**kwargs):
+def MICLauncher(commandfile,**kwargs) -> None :
     """A LauncherJob for execution entirely on an Intel Xeon Phi.
 
     See ``ClassicLauncher`` for an explanation of the parameters.
     The only difference is in the use of a LocalExecutor.
     Treatment of the MIC cores is handled in the ``HostListByName``.
     """
+    jobtype = "MICLauncher"
+    print_launcher_header( jobtype )
     jobid = JobId()
     debug = kwargs.get("debug","")
     workdir = kwargs.pop("workdir","pylauncher_tmp"+str(jobid) )
     cores = kwargs.pop("cores",1)
+    corespernode : int = int( kwargs.get("corespernode",SLURMCoresPerNode(**kwargs)) )
+    taskmaxruntime = kwargs.pop("taskmaxruntime",0)
     job = LauncherJob(
-        hostpool=HostPool( hostlist=HostListByName(cores=cores,debug=debug),
+        hostpool=HostPool( hostlist=HostListByName(**kwargs),
             commandexecutor=LocalExecutor(
                 prefix="/bin/sh ",workdir=workdir,debug=debug), 
                            debug=debug ),
         taskgenerator=WrappedTaskGenerator( 
-            FileCommandlineGenerator(commandfile,cores=cores,debug=debug),
-            workdir=workdir, **kwargs ),
+            FileCommandlineGenerator(commandfile,corespernode=corespernode,
+                                     **kwargs),
+            taskmaxruntime=taskmaxruntime, workdir=workdir, **kwargs ),
+        corespernode=corespernode,
         **kwargs)
     job.run()
-    print(job.final_report(),flush=True)
+    print(job.final_report(jobtype=jobtype),flush=True)
+
+##
+## see the "environment_list" function
+## which sets the umask in the exec files
+##
+global umask
+umask = os.umask(0o0077)
+
+##
+## We catch user signals
+## but don't do anything with them right now
+##
+import signal
+# can't get this to work with lambdas
+# this routine needs to be set by each launcher separately
+# or can we move it to the launcher class?
+def pylauncher_signal_handler( signum,frame ) -> None:
+    global the_executor
+    signame = signal.Signals(signum).name
+    print(f'Signal handler called with signal {signame} ({signum})')
+    print( f" .. forwarding signal to executor" )
+    the_executor.send_signal(signame)
+
+# def pylauncher_default_signal_handler( signum,frame ) -> None:
+#     signame = signal.Signals(signum).name
+#     print(f'Signal handler called with signal {signame} ({signum})')
+#     sys.exit(5)
+#     #pylauncher_signal_handler( signum,frame,None )
+    
 
 if __name__ == "__main__":
-    print(sys.version_info)
-    if sys.version_info<(3,8,0):
-        raise LauncherException("Pylauncher requires at least Python 3.8")
     os.environ["PYLAUNCHER_ENABLED"] = "1"
+    signal.signal( signal.SIGUSR1,pylauncher_default_signal_handler )

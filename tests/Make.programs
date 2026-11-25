@@ -1,17 +1,24 @@
 # -*- makefile -*-
-CPROGRAMS = parallel randomaction randomsleep randomcomma
+CPROGRAMS = corecount parallel randomaction randomsleep randomcomma catchsignal
 info ::
 	@echo 
 	@echo "make PROGRAM"
 	@echo "    with C programs: ${CPROGRAMS}"
 	@echo "    compiled with WAIT=SLURM_NPROCS"
 .SECONDEXPANSION:
+corecount : $$@.c
+	@if [ -z "${TACC_CC}" ] ; then \
+	    echo "No TACC_CC defined" && exit 1 ; fi
+	@${TACC_CC} \
+	    $$( if [ "${TACC_FAMILY_COMPILER}" = "intel" ] ; then \
+	          echo -qopenmp ; else echo -fopenmp ; fi ) \
+	    -o $@ $<
 parallel randomaction :
 	@slurm=${SLURM_NPROCS} && slurm=$${slurm:=40} \
 	&& wait=${WAIT} && wait=$${wait:=$${slurm}} \
 	&& echo "compile $@ with wait=$$wait" \
 	&& mpicc -o $@ $@.c -DWAIT=$${wait:=20}
-randomsleep randomcomma : $$@.c
+randomsleep randomcomma catchsignal : $$@.c
 	mpicc -g -O2 -o $@ $@.c 
 info ::
 	@echo "    with Cuda programs: ${CUPROGRAMS}"

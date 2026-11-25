@@ -1,7 +1,7 @@
 ################################################################
 ####
 #### Makefile for the pylauncher examples
-#### pylauncher is copyright Victor Eijkhout 2010-2025
+#### pylauncher is copyright Victor Eijkhout 2010-2026
 ####
 ################################################################
 
@@ -20,7 +20,7 @@ NODES = 3
 CORESPERNODE = 16
 GPUSPERNODE =
 MINUTES = 20
-QUEUE = development
+QUEUE = 
 info ::
 	@echo "================ script submission"
 	@echo "make script submit"
@@ -29,6 +29,7 @@ info ::
 	@echo "    [CORESPERNODE=... (default: ${CORESPERNODE})]"
 	@echo "    [GPUSPERNODE=... ]" 
 	@echo "    [QUEUE=... (default: ${QUEUE})]"
+	@echo "    [PROJECT=... (default is victor-only})]"
 	@echo "  this submits a jobscript (see jobscr.hostname) to the queue"
 	@echo "  available programs:"
 	@echo "    example_classic_launcher : single core jobs, found in ""commandlines"""
@@ -45,23 +46,35 @@ script :
 	    ; else \
 	      EXECUTABLE=${EXECUTABLE} \
 	    ; fi \
-	 && if [ "$$( hostname )" = "staff.vista.tacc.utexas.edu" ] ; then \
+	 && if [ ! -z "${QUEUE}" ] ; then \
+	      QUEUE=${QUEUE} \
+	    ; elif [ "$$( hostname )" = "staff.vista.tacc.utexas.edu" ] ; then \
 	      QUEUE=gg \
 	    ; elif [ "$$( hostname )" = "staff.stampede3.tacc.utexas.edu" ] ; then \
 	      QUEUE=skx-dev \
 	    ; else \
-	      QUEUE=${QUEUE} \
+	      QUEUE=development \
 	    ; fi \
+	 && if [ -z "${PROJECT}" ] ; then PROJECT=A-ccsc ; fi \
+	 && if [ "${EXECUTABLE}" = "signal" ] ; then \
+	      handling="-e /VANILLA/d -e s/HANDLING/ " \
+	    ; else \
+	      handling="-e /HANDLING/d -e s/VANILLA// " \
+	    ; fi \
+	 && echo "handling=$${handling}" \
+	 && set -x \
 	 && cat $${template} | sed -e "s/SSH/${SSH}/" -e "s/RUN/${RUN}/" \
 	        -e "s/EXECUTABLE/$${EXECUTABLE}/" -e "s/NODES/${NODES}/" \
 	        -e "s/NAME/${NAME}/" \
 	        -e "s/QUEUE/$${QUEUE}/" \
+	        -e "s/PROJECT/$${PROJECT}/" \
 	        -e "s/MINUTES/${MINUTES}/" \
 	        -e $$( if [ ! -z "${GPUSPERNODE}" ] ; then \
 	                   echo "s/=GPUSPERNODE/=${GPUSPERNODE}/" \
 	               ; else \
 	                   echo "/GPUSPERNODE/d" \
 	               ; fi ) \
+	        $${handling} \
 	        -e "/####/d" \
 	        > "$${generated}" \
 	 && chmod +x "$${generated}" \
@@ -85,14 +98,6 @@ gpusubmit :
 example_shifted_ibrun_dependencies = parallel
 
 include Make.programs
-
-info ::
-	@echo 
-	@echo "make unittests"
-	@echo "  this submits a unittest run (nosetests pylauncher.py) to the queue"
-unittests :
-	@ln -s ../pylauncher.py pylauncher.py
-	@make submit RUN=nosetests EXECUTABLE=pylauncher
 
 ##
 ## input files
