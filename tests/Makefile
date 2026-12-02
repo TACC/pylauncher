@@ -62,7 +62,6 @@ script :
 	      handling="-e /HANDLING/d -e s/VANILLA// " \
 	    ; fi \
 	 && echo "handling=$${handling}" \
-	 && set -x \
 	 && cat $${template} | sed -e "s/SSH/${SSH}/" -e "s/RUN/${RUN}/" \
 	        -e "s/EXECUTABLE/$${EXECUTABLE}/" -e "s/NODES/${NODES}/" \
 	        -e "s/NAME/${NAME}/" \

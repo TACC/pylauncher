@@ -18,20 +18,23 @@
 #
 
 function usage () {
-    echo "Usage: $0 [ -h ] [ -n nnodes ] [ -e ex1,ex2,ex3,... ]"
+    echo "Usage: $0 [ -h ] [ -n nnodes ] [ -e ex1,ex2,ex3,... ] [ -q queue ]"
     echo " where examples: ${examples}"
 }
 
+queue=
 recompile=1
 nnodes=3
 examples="classic comma core filecore block ibrun fileibrun node gpu signal submit"
 while [ $# -gt 0 ] ; do
     if [ "$1" = "-h" ] ; then
 	usage && exit 0
-    elif [ "$1" = "-n" ] ; then
-	shift && nnodes=$1 && shift
     elif [ "$1" = "-e" ] ; then
 	shift && examples=$1 && recompile=0 && shift
+    elif [ "$1" = "-n" ] ; then
+	shift && nnodes=$1 && shift
+    elif [ "$1" = "-q" ] ; then
+	shift && queue=$1 && shift
     else
 	echo "Unknown option: $1" && exit 1
     fi
@@ -60,7 +63,11 @@ fi
 # 
 # Example loop
 #
-eval QUEUE=\${QUEUE_${TACC_SYSTEM}}
+if [ ! -z "${queue}" ] ; then
+    QUEUE=${queue}
+else
+    eval QUEUE=\${QUEUE_${TACC_SYSTEM}}
+fi
 echo "QUEUE = ${QUEUE}"
 for e in \
         $( echo ${examples} | tr ',' ' ' ) \
