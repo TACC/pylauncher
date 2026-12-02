@@ -133,6 +133,7 @@ on the Unix commandline.
 This run will now quit.
 """)
     sys.exit(0)
+print( f"Using paramiko version {paramiko.__version__}" )
 import random
 import re
 import stat
@@ -1818,14 +1819,28 @@ class SSHExecutor(Executor):
                       self.debug,prefix="SSH")
         ssh = self.node_client_dict[hostname]
         cmdline = f"( {wrapped_line} ) & echo $!"
+
+        # Source - https://stackoverflow.com/a/33383984
+        # Posted by user2488286, modified by community. See post 'Timeline' for change history
+        # Retrieved 2026-11-24, License - CC BY-SA 4.0
         try:
-            stdin,stdout,stderr = ssh.exec_command( cmdline ,timeout=self.timeout)
-        except : # old paramiko value? ChannelException:
-            DebugTraceMsg("Channel exception; let's see if this blows over",prefix="SSH")
-            time.sleep(3)
-            stdin,stdout,stderr = ssh.exec_command( cmdline ,timeout=self.timeout)
+            transport = ssh.get_transport()
+            transport.send_ignore()
+        except EOFError as e:
+            raise LauncherException( "Connection prematurely closed" )
+
+        # based on: https://claude.ai/share/202bcdde-52a0-48f2-b212-8a077e10870a
+        nchannels = len(ssh.get_transport()._channels)
+        DebugTraceMsg( f"Channels open on this node: {nchannels}",
+                       self.debug,prefix="SSH" )
+        stdin,stdout,stderr = ssh.exec_command( cmdline ,timeout=self.timeout)
+        # record process IDs on this node, in case we need to kill them
+        # e.g. by `send_signal', below
         pid = stdout.readline().strip('\n')
         self.node_pids_dict[hostname].append(pid)
+        # this was never needed until:
+        # https://consult.tacc.utexas.edu/Ticket/Display.html?id=121410
+        stdout.channel.close()
     def send_signal( self,signal : str ) -> None:
         # this is activated by the global signal handler `pylauncher_signal_handler'
         # it sends the signal to all running processes.

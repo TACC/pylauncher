@@ -17,7 +17,6 @@ EXECUTABLE = classic
 SSH =
 RUN = python3
 NODES = 3
-CORESPERNODE = 16
 GPUSPERNODE =
 MINUTES = 20
 QUEUE = 
@@ -26,9 +25,8 @@ info ::
 	@echo "make script submit"
 	@echo "    [EXECUTABLE=... (default: ${EXECUTABLE})]"
 	@echo "    [NODES=... (default: ${NODES})]"
-	@echo "    [CORESPERNODE=... (default: ${CORESPERNODE})]"
 	@echo "    [GPUSPERNODE=... ]" 
-	@echo "    [QUEUE=... (default: ${QUEUE})]"
+	@echo "    [QUEUE=... ]"
 	@echo "    [PROJECT=... (default is victor-only})]"
 	@echo "  this submits a jobscript (see jobscr.hostname) to the queue"
 	@echo "  available programs:"
@@ -109,8 +107,8 @@ info ::
 	@echo "make randomcommandlines : use"
 	@echo "    COMMAND=\"mkdir -p random/PYL_ID && cd random/PYL_ID && ../../randomaction PYL_ID > random.out\""
 NCORES = ${SLURM_NPROCS}
-TIME = 20
-TMIN = 0
+TIME = 80
+TMIN = 20
 COVERAGE = 4
 COMMAND = ./randomsleep
 .PHONY : commandlines
